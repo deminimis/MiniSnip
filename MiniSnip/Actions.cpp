@@ -35,53 +35,73 @@ bool SaveBitmapToFile(HBITMAP hBitmap)
     return false;
 }
 
-static void PerformOcr_Thread(HBITMAP hBitmap, SnippingMode mode)
+static winrt::Windows::Graphics::Imaging::SoftwareBitmap CreateOcrBitmap(HBITMAP hBitmap)
 {
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    std::wstring filePath = SaveHBitmapToTempFile(hBitmap);
-    if (filePath.empty())
-    {
-        PostMessage(g_hMainWnd, WM_APP_SHOW_NOTIFICATION, NOTIFY_OCR_FAILED, 0);
-        DeleteObject(hBitmap);
-        winrt::uninit_apartment();
-        return;
-    }
+    using namespace winrt::Windows::Graphics::Imaging;
+    using winrt::Windows::Media::Ocr::OcrEngine;
+    using winrt::Windows::Storage::Streams::Buffer;
 
-    winrt::Windows::Media::Ocr::OcrEngine ocrEngine = nullptr;
+    BITMAP bitmap = {};
+    if (!GetObjectW(hBitmap, sizeof(bitmap), &bitmap) || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0)
+        throw winrt::hresult_invalid_argument();
 
-    if (!g_settings.ocrLanguage.empty())
-    {
-        try {
-            winrt::Windows::Globalization::Language lang(g_settings.ocrLanguage);
-            ocrEngine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromLanguage(lang);
-        }
-        catch (...) {
-            // Silently fallback if manual language selection fails
-        }
-    }
+    uint32_t maxDimension = OcrEngine::MaxImageDimension();
+    uint64_t byteCount = static_cast<uint64_t>(bitmap.bmWidth) * bitmap.bmHeight * 4;
+    if (static_cast<uint32_t>(bitmap.bmWidth) > maxDimension ||
+        static_cast<uint32_t>(bitmap.bmHeight) > maxDimension || byteCount > UINT32_MAX)
+        throw winrt::hresult_invalid_argument();
 
-    // Fallback to profile default if no specific language was set, or if the manual attempt failed
-    if (ocrEngine == nullptr)
-    {
-        ocrEngine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages();
-    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = bitmap.bmWidth;
+    info.bmiHeader.biHeight = -bitmap.bmHeight; // Request top-down rows for SoftwareBitmap.
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
 
-    if (ocrEngine == nullptr)
-    {
-        PostMessage(g_hMainWnd, WM_APP_SHOW_NOTIFICATION, NOTIFY_OCR_FAILED, 0);
-        DeleteFileW(filePath.c_str());
-        DeleteObject(hBitmap);
-        winrt::uninit_apartment();
-        return;
-    }
+    const auto bufferSize = static_cast<uint32_t>(byteCount);
+    Buffer pixels(bufferSize);
+    auto* pixelData = pixels.data();
+    HDC screenDC = winrt::check_pointer(GetDC(NULL));
+    int rows = GetDIBits(screenDC, hBitmap, 0, bitmap.bmHeight, pixelData, &info, DIB_RGB_COLORS);
+    ReleaseDC(NULL, screenDC);
+    if (rows != bitmap.bmHeight)
+        throw winrt::hresult_error(E_FAIL);
 
+    pixels.Length(bufferSize);
+    return SoftwareBitmap::CreateCopyFromBuffer(pixels, BitmapPixelFormat::Bgra8,
+        bitmap.bmWidth, bitmap.bmHeight, BitmapAlphaMode::Ignore);
+}
+
+static void PerformOcr_Thread(HBITMAP hBitmap, SnippingMode mode, const std::wstring& language)
+{
+    using winrt::Windows::Media::Ocr::OcrEngine;
     try
     {
-        auto file = winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(filePath.c_str()).get();
-        auto stream = file.OpenAsync(winrt::Windows::Storage::FileAccessMode::Read).get();
-        auto decoder = winrt::Windows::Graphics::Imaging::BitmapDecoder::CreateAsync(stream).get();
-        auto softwareBitmap = decoder.GetSoftwareBitmapAsync().get();
-        auto ocrResult = ocrEngine.RecognizeAsync(softwareBitmap).get();
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        struct ApartmentCleanup {
+            ~ApartmentCleanup() { winrt::uninit_apartment(); }
+        } apartment;
+
+        OcrEngine ocrEngine = nullptr;
+        if (!language.empty())
+        {
+            try
+            {
+                ocrEngine = OcrEngine::TryCreateFromLanguage(winrt::Windows::Globalization::Language(language));
+            }
+            catch (...)
+            {
+                // Fall back to the profile language if the selected language is unavailable.
+            }
+        }
+
+        if (!ocrEngine)
+            ocrEngine = OcrEngine::TryCreateFromUserProfileLanguages();
+        if (!ocrEngine)
+            throw winrt::hresult_error(E_FAIL);
+
+        auto ocrResult = ocrEngine.RecognizeAsync(CreateOcrBitmap(hBitmap)).get();
         if (ocrResult.Text().empty())
         {
             PostMessage(g_hMainWnd, WM_APP_SHOW_NOTIFICATION, NOTIFY_OCR_NOTEXT, 0);
@@ -106,22 +126,15 @@ static void PerformOcr_Thread(HBITMAP hBitmap, SnippingMode mode)
             }
         }
     }
-    catch (winrt::hresult_error const& e)
-    {
-        UNREFERENCED_PARAMETER(e);
-        PostMessage(g_hMainWnd, WM_APP_SHOW_NOTIFICATION, NOTIFY_OCR_FAILED, 0);
-    }
     catch (...)
     {
         PostMessage(g_hMainWnd, WM_APP_SHOW_NOTIFICATION, NOTIFY_OCR_FAILED, 0);
     }
 
-    DeleteFileW(filePath.c_str());
     DeleteObject(hBitmap);
-    winrt::uninit_apartment();
 }
 
 void PerformOcr(HBITMAP hBitmap, SnippingMode mode)
 {
-    std::thread(PerformOcr_Thread, hBitmap, mode).detach();
+    std::thread(PerformOcr_Thread, hBitmap, mode, g_settings.ocrLanguage).detach();
 }

@@ -5,7 +5,6 @@
 #include <knownfolders.h>
 #include <objbase.h>
 #include <comdef.h>
-#include <robuffer.h>
 #include <gdiplus.h>
 #include <string>
 #include <sstream>
@@ -26,7 +25,6 @@
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Media.Ocr.h>
 #include <winrt/Windows.Globalization.h>
-#include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 
 using namespace Gdiplus;

@@ -101,50 +101,6 @@ int GetEncoderClsid(const WCHAR* format, CLSID* pClsid)
     return -1;
 }
 
-std::wstring SaveHBitmapToTempFile(HBITMAP hBitmap)
-{
-    WCHAR tempPath[MAX_PATH];
-    WCHAR tempFile[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, tempPath))
-    {
-        return L"";
-    }
-
-    if (!GetTempFileNameW(tempPath, L"SNIP", 0, tempFile))
-    {
-        return L"";
-    }
-
-    std::wstring pngFilePath = std::wstring(tempFile) + L".png";
-    if (!MoveFileW(tempFile, pngFilePath.c_str()))
-    {
-        DeleteFileW(tempFile);
-        return L"";
-    }
-
-    CLSID pngClsid;
-    if (GetEncoderClsid(L"image/png", &pngClsid) < 0)
-    {
-        DeleteFileW(pngFilePath.c_str());
-        return L"";
-    }
-
-    std::unique_ptr<Bitmap> bitmap(Bitmap::FromHBITMAP(hBitmap, NULL));
-    if (bitmap->GetLastStatus() != Ok)
-    {
-        DeleteFileW(pngFilePath.c_str());
-        return L"";
-    }
-
-    if (bitmap->Save(pngFilePath.c_str(), &pngClsid, NULL) != Ok)
-    {
-        DeleteFileW(pngFilePath.c_str());
-        return L"";
-    }
-
-    return pngFilePath;
-}
-
 std::wstring LoadLocString(UINT id)
 {
     WCHAR buffer[256] = { 0 };
