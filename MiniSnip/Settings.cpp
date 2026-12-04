@@ -1,4 +1,5 @@
 #include "Settings.h"
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #pragma comment(lib, "uxtheme.lib")
@@ -125,6 +126,46 @@ static DWORD GetModFromHk(WORD w)
     return mod;
 }
 
+static LRESULT CALLBACK HotkeyFieldProc(HWND field, UINT message, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR capturedOnKeyDown)
+{
+    if (message == WM_NCDESTROY)
+    {
+        RemoveWindowSubclass(field, HotkeyFieldProc, subclassId);
+    }
+    else if (message == WM_KILLFOCUS && capturedOnKeyDown)
+    {
+        SetWindowSubclass(field, HotkeyFieldProc, subclassId, FALSE);
+    }
+
+    const bool keyDown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    const bool keyUp = message == WM_KEYUP || message == WM_SYSKEYUP;
+    if (wParam == VK_SNAPSHOT && (keyDown || keyUp))
+    {
+        // Print Screen can arrive as a key-up with no preceding key-down.
+        if (!capturedOnKeyDown)
+        {
+            WORD modifiers = HOTKEYF_EXT;
+            if (GetKeyState(VK_CONTROL) < 0) modifiers |= HOTKEYF_CONTROL;
+            if (GetKeyState(VK_SHIFT) < 0) modifiers |= HOTKEYF_SHIFT;
+            if (GetKeyState(VK_MENU) < 0) modifiers |= HOTKEYF_ALT;
+            SendMessage(field, HKM_SETHOTKEY, MAKEWORD(VK_SNAPSHOT, modifiers), 0);
+        }
+        SetWindowSubclass(field, HotkeyFieldProc, subclassId, keyDown);
+        return 0;
+    }
+    return DefSubclassProc(field, message, wParam, lParam);
+}
+
+static void InitHotkeyField(HWND dialog, int controlId, DWORD key, DWORD modifiers)
+{
+    HWND field = GetDlgItem(dialog, controlId);
+    SetWindowSubclass(field, HotkeyFieldProc, 0, FALSE);
+    WORD flags = GetHkCombo(modifiers);
+    if (key == VK_SNAPSHOT) flags |= HOTKEYF_EXT;
+    SendMessage(field, HKM_SETHOTKEY, MAKEWORD(key, flags), 0);
+}
+
 static INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
     static HBRUSH hBrushBg = NULL;
@@ -141,10 +182,10 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, 
 
         SetWindowTheme(GetDlgItem(hDlg, IDC_CHECK_STARTUP), L"", L"");
 
-        SendDlgItemMessage(hDlg, IDC_HOTKEY_COPY, HKM_SETHOTKEY, MAKEWORD(g_settings.hkCopyKey, GetHkCombo(g_settings.hkCopyMod)), 0);
-        SendDlgItemMessage(hDlg, IDC_HOTKEY_SAVE, HKM_SETHOTKEY, MAKEWORD(g_settings.hkSaveKey, GetHkCombo(g_settings.hkSaveMod)), 0);
-        SendDlgItemMessage(hDlg, IDC_HOTKEY_OCR, HKM_SETHOTKEY, MAKEWORD(g_settings.hkOcrKey, GetHkCombo(g_settings.hkOcrMod)), 0);
-        SendDlgItemMessage(hDlg, IDC_HOTKEY_INTERACTIVE, HKM_SETHOTKEY, MAKEWORD(g_settings.hkInteractiveKey, GetHkCombo(g_settings.hkInteractiveMod)), 0);
+        InitHotkeyField(hDlg, IDC_HOTKEY_COPY, g_settings.hkCopyKey, g_settings.hkCopyMod);
+        InitHotkeyField(hDlg, IDC_HOTKEY_SAVE, g_settings.hkSaveKey, g_settings.hkSaveMod);
+        InitHotkeyField(hDlg, IDC_HOTKEY_OCR, g_settings.hkOcrKey, g_settings.hkOcrMod);
+        InitHotkeyField(hDlg, IDC_HOTKEY_INTERACTIVE, g_settings.hkInteractiveKey, g_settings.hkInteractiveMod);
         CheckDlgButton(hDlg, IDC_CHECK_STARTUP, IsRunAtStartup() ? BST_CHECKED : BST_UNCHECKED);
 
         // Populate OCR Languages Dropdown
