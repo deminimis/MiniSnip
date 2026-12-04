@@ -1,6 +1,7 @@
 #include "Snipping.h"
 #include "Actions.h"
 #include "Utilities.h"
+#include <uxtheme.h>
 
 HBITMAP g_hScreenshot = NULL;
 HBITMAP g_hCroppedBitmap = NULL;
@@ -9,6 +10,9 @@ POINT g_endPoint = { 0, 0 };
 bool g_isSelecting = false;
 std::vector<HWND> g_hOverlayWnds;
 SnippingMode g_currentMode = SnippingMode::Interactive;
+
+static HMONITOR g_hModeTextMonitor = NULL;
+static constexpr int selectionPenWidth = 2;
 
 BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC hdcMonitor, LPRECT lprcMonitor, LPARAM dwData);
 
@@ -48,6 +52,9 @@ void StartSnipping(SnippingMode mode)
     g_hScreenshot = TakeFullscreenScreenshot();
     if (!g_hScreenshot) return;
 
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    g_hModeTextMonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     EnumDisplayMonitors(NULL, NULL, MonitorEnumProc, 0);
 }
 
@@ -79,19 +86,72 @@ BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC hdcMonitor, LPRECT lprcMoni
     return TRUE;
 }
 
+static void UpdateModeTextMonitor(POINT cursor)
+{
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    if (monitor == g_hModeTextMonitor) return;
+
+    HMONITOR previousMonitor = g_hModeTextMonitor;
+    g_hModeTextMonitor = monitor;
+    for (HWND overlay : g_hOverlayWnds)
+    {
+        HMONITOR overlayMonitor = MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST);
+        if (overlayMonitor == previousMonitor || overlayMonitor == monitor)
+        {
+            InvalidateRect(overlay, NULL, FALSE);
+        }
+    }
+}
+
+static void InvalidateSelectionBorder(RECT selection)
+{
+    if (IsRectEmpty(&selection)) return;
+
+    // Pad each edge to cover the full width of the GDI pen.
+    const int pad = selectionPenWidth;
+    const RECT edges[] = {
+        { selection.left - pad, selection.top - pad, selection.right + pad, selection.top + pad },
+        { selection.left - pad, selection.bottom - pad, selection.right + pad, selection.bottom + pad },
+        { selection.left - pad, selection.top - pad, selection.left + pad, selection.bottom + pad },
+        { selection.right - pad, selection.top - pad, selection.right + pad, selection.bottom + pad }
+    };
+
+    for (HWND overlay : g_hOverlayWnds)
+    {
+        RECT overlayRect;
+        GetWindowRect(overlay, &overlayRect);
+        for (const RECT& edge : edges)
+        {
+            RECT dirty;
+            if (IntersectRect(&dirty, &edge, &overlayRect))
+            {
+                OffsetRect(&dirty, -overlayRect.left, -overlayRect.top);
+                InvalidateRect(overlay, &dirty, FALSE);
+            }
+        }
+    }
+}
+
 LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
     switch (uMsg)
     {
     case WM_PAINT:
     {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hWnd, &ps);
+        PAINTSTRUCT ps = {};
+        HDC windowDC = BeginPaint(hWnd, &ps);
+        if (!windowDC || IsRectEmpty(&ps.rcPaint))
+        {
+            EndPaint(hWnd, &ps);
+            break;
+        }
+
+        HDC hdc = NULL;
+        HPAINTBUFFER buffer = BeginBufferedPaint(windowDC, &ps.rcPaint, BPBF_COMPATIBLEBITMAP, NULL, &hdc);
+        if (!buffer) hdc = windowDC;
 
         RECT rcWnd;
         GetWindowRect(hWnd, &rcWnd);
-        int wndWidth = rcWnd.right - rcWnd.left;
-        int wndHeight = rcWnd.bottom - rcWnd.top;
 
         HDC hdcMem = CreateCompatibleDC(hdc);
         HBITMAP hOldBitmap = (HBITMAP)SelectObject(hdcMem, g_hScreenshot);
@@ -102,17 +162,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         int sourceX = rcWnd.left - virtualScreenX;
         int sourceY = rcWnd.top - virtualScreenY;
 
-        BitBlt(hdc, 0, 0, wndWidth, wndHeight, hdcMem, sourceX, sourceY, SRCCOPY);
+        const RECT& dirty = ps.rcPaint;
+        BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+            hdcMem, sourceX + dirty.left, sourceY + dirty.top, SRCCOPY);
 
         SelectObject(hdcMem, hOldBitmap);
         DeleteDC(hdcMem);
 
-        POINT ptCursor;
-        GetCursorPos(&ptCursor);
-        HMONITOR hMonitorCursor = MonitorFromPoint(ptCursor, MONITOR_DEFAULTTONEAREST);
-        HMONITOR hMonitorWnd = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-
-        if (hMonitorCursor == hMonitorWnd)
+        if (MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST) == g_hModeTextMonitor)
         {
             std::wstring modeTextStr;
 
@@ -148,27 +205,22 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             DeleteObject(hFont);
         }
 
-        if (g_isSelecting)
+        RECT selection = GetSelectionRect();
+        if (g_isSelecting && !IsRectEmpty(&selection))
         {
-            HPEN hPen = CreatePen(PS_SOLID, 2, RGB(255, 0, 0));
+            HPEN hPen = CreatePen(PS_SOLID, selectionPenWidth, RGB(255, 0, 0));
             HGDIOBJ hOldPen = SelectObject(hdc, hPen);
             HGDIOBJ hOldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 
-            RECT rcGlobal = GetSelectionRect();
-            RECT rcLocal = rcGlobal;
-
-            rcLocal.left -= rcWnd.left;
-            rcLocal.right -= rcWnd.left;
-            rcLocal.top -= rcWnd.top;
-            rcLocal.bottom -= rcWnd.top;
-
-            Rectangle(hdc, rcLocal.left, rcLocal.top, rcLocal.right, rcLocal.bottom);
+            OffsetRect(&selection, -rcWnd.left, -rcWnd.top);
+            Rectangle(hdc, selection.left, selection.top, selection.right, selection.bottom);
 
             SelectObject(hdc, hOldPen);
             SelectObject(hdc, hOldBrush);
             DeleteObject(hPen);
         }
 
+        if (buffer) EndBufferedPaint(buffer, TRUE);
         EndPaint(hWnd, &ps);
     }
     break;
@@ -178,12 +230,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
         ClientToScreen(hWnd, &pt);
 
+        UpdateModeTextMonitor(pt);
+        if (g_isSelecting) InvalidateSelectionBorder(GetSelectionRect());
         g_startPoint = pt;
         g_endPoint = g_startPoint;
         g_isSelecting = true;
         SetCapture(hWnd);
-
-        for (HWND hOverlay : g_hOverlayWnds) InvalidateRect(hOverlay, NULL, FALSE);
     }
     break;
 
@@ -191,13 +243,13 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     {
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
         ClientToScreen(hWnd, &pt);
-
-        if (g_isSelecting)
+        UpdateModeTextMonitor(pt);
+        if (g_isSelecting && (pt.x != g_endPoint.x || pt.y != g_endPoint.y))
         {
+            InvalidateSelectionBorder(GetSelectionRect());
             g_endPoint = pt;
+            InvalidateSelectionBorder(GetSelectionRect());
         }
-
-        for (HWND hOverlay : g_hOverlayWnds) InvalidateRect(hOverlay, NULL, FALSE);
     }
     break;
 

@@ -3,6 +3,9 @@
 #include "Snipping.h"
 #include "NotificationWindow.h"
 #include "ActionToolbar.h"
+#include <uxtheme.h>
+
+#pragma comment(lib, "uxtheme.lib")
 
 HINSTANCE g_hInstance = NULL;
 ULONG_PTR g_gdiplusToken = 0;
@@ -82,6 +85,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         PostMessage(g_hMainWnd, WM_APP_START_SNIP, 0, 0);
     }
 
+    HRESULT bufferedPaintResult = BufferedPaintInit();
     MSG msg;
     while (GetMessage(&msg, NULL, 0, 0))
     {
@@ -89,6 +93,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         DispatchMessage(&msg);
     }
 
+    if (SUCCEEDED(bufferedPaintResult)) BufferedPaintUnInit();
     GdiplusShutdown(g_gdiplusToken);
     winrt::uninit_apartment();
     return (int)msg.wParam;
